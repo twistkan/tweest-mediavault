@@ -65,8 +65,9 @@ class LocalAI:
         embedding=self.image_embedding(image)
         faces=self.faces(image)
         with catalog.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             # Do not overwrite a newer scan or records removed while analysis was running.
-            current=db.execute('SELECT mtime,size FROM media WHERE key=?',(key,)).fetchone()
+            current=db.execute('SELECT mtime,size FROM media WHERE key=? AND recycled=0',(key,)).fetchone()
             if not current or current['mtime']!=row['mtime'] or current['size']!=row['size']:
                 return []
             db.execute('DELETE FROM faces WHERE media_key=?',(key,))
@@ -77,7 +78,7 @@ class LocalAI:
 
     def analyze(self, catalog, checkpoint, notify,priority=None):
         with catalog.connect() as db:
-            keys = [r[0] for r in db.execute("SELECT key FROM media WHERE kind='photo' AND error IS NULL AND ai_done=0")]
+            keys = [r[0] for r in db.execute("SELECT key FROM media WHERE recycled=0 AND kind='photo' AND error IS NULL AND ai_done=0")]
         for index, key in enumerate(keys):
             if not checkpoint():
                 return

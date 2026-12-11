@@ -1,6 +1,6 @@
 # Tweest MediaVault
 
-**[Download for Windows](https://github.com/twistkan/tweest-mediavault/releases/download/v0.2.9/TweestMediaVaultSetup-0.2.9.exe)** · [Release notes and checksums](https://github.com/twistkan/tweest-mediavault/releases/tag/v0.2.9)
+**[Download for Windows](https://github.com/twistkan/tweest-mediavault/releases/latest)**
 
 [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-Support%20Twist%20Apps-FFDD00?style=flat&logo=buymeacoffee&logoColor=black)](https://www.yotip.me/twistkan)
 
@@ -16,12 +16,12 @@ Library view with generated sample media.
 
 Open Tweest MediaVault from the packaged executable or installer-created shortcut. Add or drop a folder to index photos and video thumbnails. No source is scanned until you add it or press Rescan. Start with a representative sample rather than the entire archive.
 
-- **Rescan** checks size and modification time and retains completed work. **Pause / Resume** controls the current scan or visual/face indexing job. After closing mid-job, Rescan or Index visual & faces skips completed items.
+- **Rescan** checks size and modification time and retains completed work. **Pause / Resume** controls the current scan or visual/face indexing job. On startup, indexing skips completed items.
 - The installed app's persistent SQLite catalog and thumbnails are kept under `%LOCALAPPDATA%\TweestMediaVault\data`, so the app works normally when installed in Program Files. A development run keeps data in this project's `data` directory. An existing beside-executable catalog is copied to the user profile on first launch if no profile catalog exists; the old copy is retained. Reopening reads the catalog before checking source drives. The grid paints visible thumbnails using a bounded in-memory cache; **Load more** loads another page of metadata.
 - **Names, tags & filenames** searches original filenames, manually saved tags and confirmed person names. Any part of a saved person name also finds possible similar faces, visibly marked for review: Daphine or Aine both find Daphine Aine. Similar people mode supports the same partial names. A shared name returns matches for all named people containing it; people are not merged. Existing names in filenames are searchable immediately; they are not treated as proven face identities. Existing labels and face indexes need no rescan for this search update.
 - Select a photo and save comma-separated tags. This never renames the photo or writes EXIF/IPTC metadata. For identifying a person, choose **Name a person…** in either preview. It prepares that photo's faces locally when needed, offers an existing single tag as a suggested name, and asks you to choose a face when several people are present. General photo tags and filename names are not silently assigned to faces.
-- After a folder scan, local visual/face preparation starts automatically when bundled models are available. It can be paused. If you request a person name during indexing, that photo is queued next. Person searches use the completed face cache and remain available while indexing continues. **Index visual & faces** also resumes preparation for an existing catalog.
-- **Similar people** combines exact text results with conservative local face-similarity matches from your named references. Matches remain suggestions, especially across decades, ages or poor lighting. **People** lists confirmed named people. Automatic unnamed-person clustering and a full group merge/split editor are not part of this first prototype.
+- After a folder scan, local visual/face preparation starts automatically when bundled models are available. It can be paused. If you request a person name during indexing, that photo is queued next. Person searches use the completed face cache and remain available while indexing continues. **Index now** also resumes preparation for an existing catalog.
+- **Similar people** combines exact text results with conservative local face-similarity matches from your named references. Matches remain suggestions, especially across decades, ages or poor lighting. **People & Places** lists confirmed names and tagged places. Automatic unnamed-person clustering and a full group merge/split editor are not part of this first prototype.
 - **Visual scenes** searches the local CLIP photo index using natural language. It does not examine scenes inside video clips or transcribe audio. The CPU backend is intentional for broad compatibility; GPU acceleration is not yet validated.
 - Video tiles show a cached frame and duration when supported by the installed decoder. Open preview provides local video playback. HEIC/HEIF and some phone codecs may be unsupported; individual failures are retained visibly instead of blocking the library.
 - The full video preview shows its cached thumbnail until you press Play, rather than an empty black player. Pausing retains the playing frame; stopping/end-of-playback returns to the thumbnail. Cached posters can still identify a clip on a disconnected drive, with playback disabled. If a thumbnail is unavailable, an explanatory placeholder is shown. Wheel up/down over either the poster or playing-video area navigates previous/next through mixed photo/video results; the timeline and volume controls keep their own input behavior. Zoomed photos still scroll vertically rather than navigating.
@@ -61,3 +61,16 @@ The first prototype uses Qt for Python ([documentation](https://doc.qt.io/qtforp
 
 Run `test_vault.py` for generated-media data safety checks. Run `desktop_app.py --smoke` for a native-window startup screenshot. These commands do not scan the user's archive. Prototype accuracy, full-library throughput, and portability to a clean second PC require separate validation.
 
+### Resume indexing and browse saved labels
+
+MediaVault resumes unfinished visual and face indexing when opened normally. Use **Index now** to start immediately or resume paused indexing. Completed photos keep their detections and confirmed names. **People & Places** lists saved face names and places. Add a tag such as `Place: Kampala` to a photo or video to list it under Tagged places. Select a place to show media with that place tag. Existing general tags remain searchable.
+
+### Keep your labels when reinstalling Windows
+
+Before reinstalling, open **People & Places**, click **Back up labels…**, and save the .mvlabels file somewhere you can access after reinstalling. The backup contains saved tags, names, and local face data. Keep it private. The backup shows how many labelled files were unavailable or had changed at export time.
+
+After reinstalling, add and rescan your media folders, open **People & Places**, and choose **Restore labels…**. Select your backup and review the preview before applying it. The app matches unchanged file contents even if drive letters, folders or filenames changed. It preserves current labels and skips ambiguous copies or conflicting face names.
+
+If a tile shows **Preview unavailable** and the original is reachable, select the item and click **Repair thumbnail** in the preview. This regenerates its cache image without changing the original or the saved face data.
+
+In the full preview, **Delete…** moves the selected original to the Windows Recycle Bin after confirmation. If you restore it to its original location, press **Rescan** to bring it back with its saved labels.

@@ -8,7 +8,7 @@ import sys
 import zipfile
 
 ROOT=Path(__file__).resolve().parent
-SETUP_NAME='TweestMediaVaultSetup-0.2.9'
+SETUP_NAME='TweestMediaVaultSetup-0.2.12'
 
 def run(args):
     environment=os.environ.copy()

@@ -1,5 +1,7 @@
 """Local preview actions; no upload or network-sharing service."""
+import ctypes
 import os
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,6 +11,17 @@ def original_file(value):
     if not path.is_file():
         raise FileNotFoundError('The original is unavailable. Reconnect its source drive to open, copy or share it.')
     return path
+
+def recycle_original(path):
+    """Move a single local file to the OS trash using Qt's native Shell integration."""
+    from PySide6.QtCore import QFile
+
+    if sys.platform == 'win32' and ctypes.windll.kernel32.GetDriveTypeW(str(path.anchor)) != 3:
+        raise OSError('This location cannot use the Windows Recycle Bin.')
+    original = QFile(path.as_posix())
+    if not original.moveToTrash():
+        raise OSError('Windows could not move this file to the Recycle Bin.')
+
 
 def show_in_explorer(value):
     path=original_file(value)

@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from datetime import date
 
 from PySide6.QtCore import Qt, QSize, QTimer, Signal, QObject, QAbstractListModel, QModelIndex, QRect, QEvent,QStandardPaths
 from PySide6.QtGui import QColor, QPalette, QPixmap, QIcon, QPainter, QFont, QImageReader
@@ -16,7 +17,8 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QFrame, QLabe
     QLineEdit, QComboBox, QHBoxLayout, QVBoxLayout, QListView, QAbstractItemView,
     QStyledItemDelegate, QStackedWidget, QListWidget, QListWidgetItem, QFileDialog,
     QMessageBox, QCheckBox, QInputDialog, QDialog, QSlider, QScrollArea,QGridLayout,QMenu,QSizePolicy,QStyle,QStyleOptionSlider)
-from vault_core import Catalog, Indexer, MONTH_NAMES
+from vault_core import Catalog, Indexer, MONTH_NAMES, repair_thumbnail
+from label_backup import EXTENSION, export_labels, restore_labels
 from library_audit import audit_library,prepare_imports,log_event
 from storage_paths import data_folder,migrate_legacy_data
 from PySide6.QtSvg import QSvgRenderer
@@ -41,6 +43,10 @@ QLabel#muted{color:#b3adbf;font-size:12px;} QLabel#status{color:#d3c9ad;font-siz
 QPushButton{background:#282833;border:1px solid #48444f;border-radius:6px;padding:8px 13px;}
 QPushButton:hover{background:#373540;border-color:#8e784d;} QPushButton:pressed{background:#4a4030;}
 QPushButton:disabled{color:#777481;border-color:#34323d;}
+QPushButton#deletePreview{background:#602e38;border-color:#9e505d;color:#ffe4e6;}
+QPushButton#deletePreview:hover{background:#793744;border-color:#c76776;}
+QPushButton#deletePreview:pressed{background:#4e2530;}
+QPushButton#deletePreview:disabled{background:#352731;border-color:#503740;color:#947982;}
 QPushButton#primary{background:#51442c;border-color:#8d713d;color:#ffe3a4;}
 QPushButton#nav{text-align:left;background:transparent;border:0;padding:13px 15px;color:#c6c0d2;}
 QPushButton#nav:checked{background:#393640;border-left:3px solid #f5c45b;color:#fff0cd;}
@@ -319,7 +325,12 @@ class MediaDialog(QDialog):
         self.next_button=button('Next',lambda:self.navigate(1)); self.next_button.setIcon(menu_icon('next'))
         navigation.addWidget(self.previous_button); navigation.addWidget(self.next_button)
         self.counter=label('','muted'); navigation.addWidget(self.counter)
-        self.edit_button=button('Edit a copy…',self.edit_photo); self.edit_button.setIcon(menu_icon('edit')); navigation.addWidget(self.edit_button); navigation.addStretch()
+        self.edit_button=button('Edit a copy…',self.edit_photo); self.edit_button.setIcon(menu_icon('edit')); navigation.addWidget(self.edit_button)
+        self.delete_button=button('Delete…',self.delete_media)
+        self.delete_button.setObjectName('deletePreview')
+        self.delete_button.setAutoDefault(False)
+        self.delete_button.setToolTip('Move this original to the Recycle Bin')
+        navigation.addWidget(self.delete_button); navigation.addStretch()
         self.zoom_controls=QWidget(); zoomrow=QHBoxLayout(self.zoom_controls); zoomrow.setContentsMargins(0,0,0,0)
         from photo_view import PhotoView
         self.photo_view=PhotoView(); self.zoom_label=label(); self.zoom_label.setMinimumWidth(85)
@@ -397,6 +408,7 @@ class MediaDialog(QDialog):
         if self.player:self.player.stop(); self.player.setSource(QUrl())
         self.row=row; self.setWindowTitle(row['name']); self.path_label.setText(row['path']); self.actions.set_row(row)
         self.edit_button.setEnabled(row['kind']=='photo')
+        self.delete_button.setEnabled(Path(row['path']).is_file())
         self.counter.setText(f'{self.position+1:,} / {len(self.keys):,}')
         self.previous_button.setEnabled(self.position>0); self.next_button.setEnabled(self.position<len(self.keys)-1)
         self.media_note.hide(); self.zoom_controls.setVisible(row['kind']=='photo')
@@ -426,8 +438,54 @@ class MediaDialog(QDialog):
             if row:
                 self.position=position; self.show_media(row)
                 self.owner.current=row; self.owner.update_preview()
-                return
+                return True
             position+=step
+        return False
+
+    def delete_media(self):
+        if self.owner.working and self.owner.job_kind!='ai' and self.owner.busy():
+            return
+        row=self.row
+        path=Path(row['path'])
+        try:
+            original=path.stat()
+        except OSError:
+            self.delete_button.setEnabled(False)
+            QMessageBox.warning(self,'Original unavailable','Reconnect the source drive and try again.')
+            return
+        answer=QMessageBox.question(
+            self,'Delete this file?',
+            f"Move this original to the Windows Recycle Bin?\n\n{path}",
+            QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if answer!=QMessageBox.StandardButton.Yes:
+            return
+        if self.owner.working and self.owner.job_kind!='ai' and self.owner.busy():
+            return
+        if row['kind']=='video' and self.player:
+            from PySide6.QtCore import QUrl
+            self.player.stop()
+            self.player.setSource(QUrl())
+        try:
+            self.owner.catalog.recycle(row['key'],row['path'],(row['size'],row['mtime']),
+                                       original.st_dev,original.st_ino)
+        except (OSError,ValueError,sqlite3.Error) as error:
+            if row['kind']=='video':
+                self.show_media(row)
+            QMessageBox.warning(self,'Could not delete file',str(error))
+            return
+
+        self.keys.pop(self.position)
+        self.position-=1
+        if not self.navigate(1):
+            self.position+=1
+            if not self.navigate(-1):
+                self.owner.clear_current()
+                self.close()
+        self.owner.model.replace([item for item in self.owner.model.rows if item['key']!=row['key']])
+        self.owner.refresh()
+        self.owner.load_people()
+        self.owner.status.setText('Moved to the Windows Recycle Bin.')
 
     def edit_photo(self):open_photo_editor(self.row,self.owner,self)
 
@@ -484,6 +542,7 @@ class VaultWindow(QMainWindow):
         self.people_bus=Bus(); self.people_bus.result.connect(self.on_people_result); self.people_worker=None; self.priority_person_key=None
         self.audit_bus=Bus(); self.audit_bus.result.connect(self.on_audit_result); self.audit_worker=None
         self.audit_report=None; self.audit_stop=threading.Event(); self.rescan_pending=None
+        self.deferred_label_action=None
         root=QWidget(); self.setCentralWidget(root); outer=QVBoxLayout(root); outer.setContentsMargins(0,0,0,0); outer.setSpacing(0)
         title=QFrame(); title.setObjectName('title'); top=QHBoxLayout(title); top.setContentsMargins(22,12,22,12)
         logo=label(); logo.setPixmap(QPixmap(str(LOGO)).scaled(64,64,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)); top.addWidget(logo)
@@ -493,7 +552,7 @@ class VaultWindow(QMainWindow):
         sidebar=QFrame(); sidebar.setObjectName('sidebar'); sidebar.setFixedWidth(205); side=QVBoxLayout(sidebar); side.setContentsMargins(14,25,14,18); side.setSpacing(7)
         side.addWidget(label('YOUR COLLECTION','muted')); self.nav={}
         for name in ['Library','Photos','Videos','Favourites','People','Folders']:
-            item=button(name,lambda checked=False,n=name:self.change_view(n)); item.setObjectName('nav'); item.setCheckable(True); item.setIcon(menu_icon(name)); item.setIconSize(QSize(21,21)); self.nav[name]=item; side.addWidget(item)
+            item=button('People && Places' if name=='People' else name,lambda checked=False,n=name:self.change_view(n)); item.setObjectName('nav'); item.setCheckable(True); item.setIcon(menu_icon(name)); item.setIconSize(QSize(21,21)); self.nav[name]=item; side.addWidget(item)
         side.addSpacing(24); side.addWidget(label('FOLDER SOURCES','muted'))
         self.source_list=QListWidget(); self.source_list.setMaximumHeight(200); self.source_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); self.source_list.setTextElideMode(Qt.TextElideMode.ElideMiddle); self.source_list.itemClicked.connect(self.source_selected); side.addWidget(self.source_list)
         side.addWidget(button('+ Add folders',self.add_folder)); side.addStretch()
@@ -513,7 +572,9 @@ class VaultWindow(QMainWindow):
         for number,name in enumerate(MONTH_NAMES,1):self.month.addItem(name,f'{number:02}')
         self.month.setAccessibleName('Filter by month'); self.month.setToolTip('Month folder, or media date when no month folder is recognised')
         filters.addWidget(self.month)
-        self.ai_button=button('Index visual && faces',self.start_ai); filters.addWidget(self.ai_button)
+        self.ai_button=button('Index now',self.index_now)
+        self.ai_button.setToolTip('Start or resume offline visual and face indexing')
+        filters.addWidget(self.ai_button)
         for combo in [self.kind,self.source_filter,self.year,self.month]: combo.currentIndexChanged.connect(self.refresh)
         main.addLayout(filters)
         self.audit_banner=QWidget(); auditrow=QHBoxLayout(self.audit_banner); auditrow.setContentsMargins(0,0,0,0)
@@ -524,10 +585,12 @@ class VaultWindow(QMainWindow):
         self.poster=label(); self.poster.setFixedSize(210,170); self.poster.setAlignment(Qt.AlignmentFlag.AlignCenter); previewrow.addWidget(self.poster)
         details=QVBoxLayout(); details.addWidget(label('IN FOCUS','eyebrow')); self.preview_title=label('Your collection starts here','previewTitle'); self.preview_title.setWordWrap(True); details.addWidget(self.preview_title)
         self.metadata=label('Add a folder to build your local library.','muted'); self.metadata.setWordWrap(True); details.addWidget(self.metadata)
-        self.tag_edit=QLineEdit(); self.tag_edit.setPlaceholderText('Tags, e.g. Ivan, family, birthday'); self.tag_edit.setEnabled(False); details.addWidget(self.tag_edit)
+        self.tag_edit=QLineEdit(); self.tag_edit.setPlaceholderText('Tags, e.g. family, birthday, Place: Kampala'); self.tag_edit.setEnabled(False); details.addWidget(self.tag_edit)
         actions=QHBoxLayout(); self.save_tag=button('Save tags',self.save_tags,True); self.open_button=button('Open preview',self.open_preview)
         self.edit_button=button('Edit a copy…',lambda:open_photo_editor(self.current,self,self)); self.edit_button.setIcon(menu_icon('edit'))
-        actions.addWidget(self.save_tag); actions.addWidget(self.open_button); actions.addWidget(self.edit_button); actions.addStretch(); details.addLayout(actions)
+        self.repair_button=button('Repair thumbnail',self.repair_selected_thumbnail); self.repair_button.hide()
+        actions.addWidget(self.save_tag); actions.addWidget(self.open_button); actions.addWidget(self.edit_button)
+        actions.addWidget(self.repair_button); actions.addStretch(); details.addLayout(actions)
         self.face_row=QHBoxLayout(); details.addLayout(self.face_row); previewrow.addLayout(details,1); main.addWidget(self.preview)
         self.actions=PreviewActions(None,self); details.addWidget(self.actions)
         hint=label('Tags describe a photo. Name a person to find matching faces — offline.','muted'); hint.setWordWrap(True); details.addWidget(hint)
@@ -540,8 +603,17 @@ class VaultWindow(QMainWindow):
         folderpage=QWidget(); fp=QVBoxLayout(folderpage); fp.addWidget(label('Manage your source folders','heading')); fp.addWidget(label('Removing a source affects this library only. Your photos and videos stay where they are.','muted'))
         self.folders=QListWidget(); fp.addWidget(self.folders,1); fa=QHBoxLayout(); fa.addWidget(button('Add folder',self.add_folder,True)); fa.addWidget(button('Remove selected folder',self.remove_source)); fa.addWidget(button('Clear library…',lambda:self.remove_source(all_sources=True))); fp.addLayout(fa); self.pages.addWidget(folderpage)
         checks=QHBoxLayout(); checks.addWidget(button('Check for missing media',lambda:self.check_folders(True))); checks.addWidget(button('Open library log',self.open_library_log)); fp.addLayout(checks)
-        peoplepage=QWidget(); pp=QVBoxLayout(peoplepage); pp.addWidget(label('People you remember','heading')); pp.addWidget(label('Name a detected face in the photo preview. Search similar faces, then review possible matches.','muted'))
-        self.people=QListWidget(); self.people.itemClicked.connect(self.person_selected); pp.addWidget(self.people,1); self.pages.addWidget(peoplepage)
+        peoplepage=QWidget(); pp=QVBoxLayout(peoplepage); pp.addWidget(label('Named faces','heading')); pp.addWidget(label('Name a detected face in the photo preview. Search similar faces, then review possible matches.','muted'))
+        self.people=QListWidget(); self.people.itemActivated.connect(self.person_selected); self.people.itemClicked.connect(self.person_selected); pp.addWidget(self.people,1)
+        pp.addWidget(label('Tagged places','heading'))
+        pp.addWidget(label('Save a tag such as Place: Kampala on a photo or video to list it here.','muted'))
+        self.places=QListWidget(); self.places.itemClicked.connect(self.place_selected); self.places.itemActivated.connect(self.place_selected); pp.addWidget(self.places,1)
+        backups=QHBoxLayout()
+        backups.addWidget(button('Back up labels…',self.back_up_labels))
+        backups.addWidget(button('Restore labels…',self.restore_label_backup))
+        backups.addStretch()
+        pp.addLayout(backups)
+        self.pages.addWidget(peoplepage)
         self.status=label('Ready · add a folder to begin.','status'); main.addWidget(self.status)
         self.timer=QTimer(self); self.timer.setInterval(1200); self.timer.timeout.connect(self.progress_refresh); self.timer.start()
         self.load_sources(); self.change_view('Library'); self.refresh()
@@ -567,17 +639,17 @@ class VaultWindow(QMainWindow):
         index=self.source_filter.findData(previous); self.source_filter.setCurrentIndex(max(0,index)); self.source_filter.blockSignals(False)
         current=self.year.currentData(); self.year.blockSignals(True); self.year.clear(); self.year.addItem('All years','')
         with self.catalog.connect() as db:
-            for row in db.execute("SELECT DISTINCT COALESCE(NULLIF(folder_year,''),substr(date,1,4)) year FROM media WHERE date IS NOT NULL ORDER BY year DESC"):
+            for row in db.execute("SELECT DISTINCT COALESCE(NULLIF(folder_year,''),substr(date,1,4)) year FROM media WHERE recycled=0 AND date IS NOT NULL ORDER BY year DESC"):
                 self.year.addItem(row[0],row[0])
         self.year.setCurrentIndex(max(0,self.year.findData(current))); self.year.blockSignals(False)
 
     def change_view(self,name):
         self.view=name
         for n,item in self.nav.items(): item.setChecked(n==name); item.setIcon(menu_icon(n,n==name))
-        self.heading.setText('Your memories, together.' if name=='Library' else name)
+        self.heading.setText({'Library':'Your memories, together.','People':'People & Places'}.get(name,name))
         self.pages.setCurrentIndex(1 if name=='Folders' else 2 if name=='People' else 0)
         self.preview.setVisible(name not in ['Folders','People'])
-        if name=='People': self.load_people()
+        if name=='People': self.load_people(); self.load_places()
         if name in ['Photos','Videos','Library','Favourites']:
             self.kind.blockSignals(True); self.kind.setCurrentIndex({'Library':0,'Favourites':0,'Photos':1,'Videos':2}[name]); self.kind.blockSignals(False)
         self.refresh()
@@ -588,15 +660,101 @@ class VaultWindow(QMainWindow):
     def person_selected(self,item):
         name=item.data(Qt.ItemDataRole.UserRole)
         if not name: return
-        self.change_view('Library'); self.mode.setCurrentIndex(1); self.search.setText(name); self.refresh()
+        if self.view!='People':return
+        self.reset_filters(); self.mode.setCurrentIndex(1); self.search.setText(name); self.refresh()
 
     def load_people(self):
         self.people.clear()
         with self.catalog.connect() as db:
-            for row in db.execute('SELECT p.name,COUNT(f.id) n FROM people p LEFT JOIN faces f ON f.person=p.id WHERE p.name IS NOT NULL GROUP BY p.name ORDER BY p.name'):
+            for row in db.execute('SELECT p.name,COUNT(m.key) n FROM people p LEFT JOIN faces f ON f.person=p.id AND f.confirmed=1 LEFT JOIN media m ON m.key=f.media_key AND m.recycled=0 WHERE p.name IS NOT NULL GROUP BY p.name ORDER BY p.name'):
                 item=QListWidgetItem(f"{row['name']}  ·  {row['n']} confirmed faces  ·  click to find possible matches")
                 item.setData(Qt.ItemDataRole.UserRole,row['name']); self.people.addItem(item)
         if self.people.count()==0: self.people.addItem('No named people yet. Index faces, open a photo and choose a face to name.')
+
+    def load_places(self):
+        self.places.clear()
+        for row in self.catalog.places():
+            item=QListWidgetItem(f"{row['name']}  ·  {row['count']} media")
+            item.setData(Qt.ItemDataRole.UserRole,row['name'])
+            self.places.addItem(item)
+        if not self.places.count(): self.places.addItem('No places tagged yet.')
+
+    def place_selected(self,item):
+        name=item.data(Qt.ItemDataRole.UserRole)
+        if not name or self.view!='People':return
+        self.reset_filters()
+        self.search.setText('Place: '+name)
+        self.refresh()
+
+    def label_action_busy(self,action):
+        if self.working and self.job_kind=='ai':
+            was_running=not self.indexer.pause.is_set()
+            if self.deferred_label_action is None:
+                self.deferred_label_action=(action,was_running)
+            self.indexer.stop.set()
+            self.indexer.pause.clear()
+            self.status.setText('Opening label tools after the current photo finishes…')
+            return True
+        return self.busy()
+
+    def back_up_labels(self):
+        if self.label_action_busy(self.back_up_labels):return
+        folder=QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+        default=Path(folder or Path.home()) / f'MediaVault-labels-{date.today().isoformat()}{EXTENSION}'
+        selected,_=QFileDialog.getSaveFileName(
+            self,'Back up labels',str(default),f'MediaVault label backup (*{EXTENSION})')
+        if not selected:return
+        destination=Path(selected)
+        if destination.suffix.casefold()!=EXTENSION:
+            destination=destination.with_name(destination.name+EXTENSION)
+        self.status.setText('Backing up saved tags and face names locally…')
+        self.run_job(lambda:export_labels(self.catalog,destination,self.audit_stop.is_set),
+                     lambda result:self.label_backup_saved(destination,result),kind='labels')
+
+    def label_backup_saved(self,destination,result):
+        saved,unavailable=result['saved'],result['unavailable']
+        summary=(f'Saved labels for {saved:,} media files to:\n{destination}' if saved else
+                 'No labels were backed up.')
+        if unavailable:
+            summary+=f'\n\n{unavailable:,} labelled originals were unavailable or changed. Reconnect or rescan them before backing up again.'
+        self.status.setText('Label backup finished.')
+        QMessageBox.information(self,'Label backup',summary)
+
+    def restore_label_backup(self):
+        if self.label_action_busy(self.restore_label_backup):return
+        if not self.catalog.count():
+            QMessageBox.information(self,'Scan media first','Add and scan your media folders, then restore your labels.')
+            return
+        selected,_=QFileDialog.getOpenFileName(
+            self,'Restore labels','',f'MediaVault label backup (*{EXTENSION})')
+        if not selected:return
+        self.status.setText('Matching backup labels to your scanned media…')
+        self.run_job(lambda:restore_labels(self.catalog,selected,stop=self.audit_stop.is_set),
+                     lambda result:self.confirm_label_restore(selected,result[0]),kind='labels')
+
+    def confirm_label_restore(self,selected,counts):
+        summary=(f"{counts['tags_added']:,} tags and {counts['names_added']:,} face labels to add.\n"
+                 f"{counts['labels_already_present']:,} face labels already present.\n"
+                 f"{counts['unmatched_items']:,} media entries had no unique matching file.\n"
+                 f"{counts['faces_skipped']:,} face labels skipped because a detection or saved name differs.")
+        if not (counts['tags_added'] or counts['names_added']):
+            self.status.setText('Label restore preview finished.')
+            QMessageBox.information(self,'Label restore preview',summary)
+            return
+        answer=QMessageBox.question(self,'Restore labels',summary+'\n\nAdd these labels to your current library?',
+                                     QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                                     QMessageBox.StandardButton.No)
+        if answer==QMessageBox.StandardButton.Yes:
+            self.status.setText('Restoring labels and saving a catalog backup…')
+            self.run_job(lambda:restore_labels(self.catalog,selected,expected=counts,stop=self.audit_stop.is_set),
+                         self.labels_restored,kind='labels')
+        else:
+            self.status.setText('Label restore cancelled.')
+
+    def labels_restored(self,result):
+        counts,_=result
+        self.load_people(); self.load_places(); self.refresh()
+        self.status.setText(f"Restored {counts['tags_added']:,} tags and {counts['names_added']:,} face labels.")
 
     def add_folder(self):
         if self.busy(): return
@@ -706,12 +864,25 @@ class VaultWindow(QMainWindow):
         self.pause_button.setText('Pause' if paused else 'Resume')
         self.status.setText('Resumed.' if paused else 'Paused. Completed work is saved; closing is safe.')
 
+    def index_now(self):
+        if self.working:
+            if self.job_kind=='ai':
+                if self.indexer.pause.is_set():self.pause_job()
+                else:self.status.setText('Visual and face indexing is already running.')
+            else:
+                self.status.setText('Visual and face indexing will start after the current task.')
+                QTimer.singleShot(180,self.auto_ai)
+            return
+        self.start_ai()
+
     def start_ai(self):
         if self.busy(): return
-        if not all((MODELS/name).exists() for name in ['vision.onnx','text.onnx','yunet.onnx','sface.onnx','tokenizer.json','clip-config.json']):
+        if not self.models_ready():
             QMessageBox.information(self,'Local AI models','Local model files are not installed. Filename and tag search still works. See README.md for the one-time model setup.'); return
         if not self.catalog.count():
             self.status.setText('Add and scan a sample folder before indexing visual content and faces.'); return
+        if not self.catalog.ai_pending():
+            self.status.setText('Visual and face indexing is up to date.'); return
         self.indexer=Indexer(self.catalog,self.bus.message.emit); self.pause_button.setEnabled(True)
         self.status.setText('Loading local AI. Browsing stays available…')
         def analyze():
@@ -742,6 +913,11 @@ class VaultWindow(QMainWindow):
         if kind=='scan' and self.models_ready() and self.catalog.ai_pending():
             QTimer.singleShot(180,self.auto_ai)
         if kind=='scan':self.check_folders(False)
+        if kind=='ai' and self.deferred_label_action:
+            action,resume=self.deferred_label_action
+            self.deferred_label_action=None
+            action()
+            if resume:QTimer.singleShot(180,self.auto_ai)
         if kind in ['scan','ai'] and self.priority_person_key:
             key=self.take_priority_person(); QTimer.singleShot(100,lambda:self.name_person(key))
 
@@ -752,7 +928,7 @@ class VaultWindow(QMainWindow):
         return all((MODELS/name).exists() for name in ['vision.onnx','text.onnx','yunet.onnx','sface.onnx','tokenizer.json','clip-config.json'])
 
     def auto_ai(self):
-        if self.closing:return
+        if self.closing or not self.models_ready():return
         if self.working:
             QTimer.singleShot(800,self.auto_ai); return
         if self.catalog.ai_pending(): self.start_ai()
@@ -761,6 +937,11 @@ class VaultWindow(QMainWindow):
         if self.pending_refresh:
             self.pending_refresh=False
             if self.mode.currentIndex() in [0,1]: self.refresh()
+            if self.job_kind=='ai' and self.current and not self.current['ai_done']:
+                row=self.catalog.row(self.current['key'])
+                if row and row['ai_done']:
+                    self.current['ai_done']=row['ai_done']
+                    self.update_faces(row)
 
     def load_more(self): self.limit+=500; self.refresh()
 
@@ -777,11 +958,13 @@ class VaultWindow(QMainWindow):
         generation=self.search_generation=self.search_generation+1
         text=self.search.text().strip(); kind=['','photo','video'][self.kind.currentIndex()]
         mode=self.mode.currentIndex()
-        named_person=self.catalog.has_named_person(text)
+        place=self.selected_place(text) if mode==0 else ''
+        named_person=not place and self.catalog.has_named_person(text)
         args={'kind':kind,'source':self.source_filter.currentData(),'year':self.year.currentData() or '', 'month':self.month.currentData() or '', 'limit':self.limit,'favourite_only':self.view=='Favourites'}
         if (mode==0 and not named_person) or not text:
-            matching=self.catalog.items(text=text,count_only=True,**args)
-            self.show_rows(self.catalog.items(text=text,**args),matching=matching); return
+            query={'place':place} if place else {'text':text}
+            matching=self.catalog.items(count_only=True,**query,**args)
+            self.show_rows(self.catalog.items(**query,**args),matching=matching); return
         if mode==1 or (mode==0 and named_person):
             self.start_people_search(generation,text,args); return
         # Search runs off the UI thread. Source/date filters apply before similarity ranking.
@@ -845,7 +1028,21 @@ class VaultWindow(QMainWindow):
         if possible:self.metadata.setText('Possible face match · please review\n'+self.metadata.text())
         pixmap=QPixmap(row['thumb']) if row['thumb'] else QPixmap()
         self.poster.setPixmap(pixmap.scaled(210,170,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+        self.repair_button.setVisible(pixmap.isNull() and Path(row['path']).is_file())
         self.tag_edit.setEnabled(True); self.save_tag.setEnabled(True); self.open_button.setEnabled(True); self.tag_edit.setText(', '.join(json.loads(row['tags'])))
+        self.update_faces(row)
+
+    def repair_selected_thumbnail(self):
+        if not self.current or self.busy():return
+        key=self.current['key']
+        self.status.setText('Regenerating thumbnail from the original…')
+        self.run_job(lambda:repair_thumbnail(self.catalog,key),self.thumbnail_repaired,kind='thumbnail')
+
+    def thumbnail_repaired(self,key):
+        self.refresh()
+        self.status.setText('Thumbnail repaired.')
+
+    def update_faces(self,row):
         while self.face_row.count():
             item=self.face_row.takeAt(0)
             if item.widget(): item.widget().deleteLater()
@@ -932,12 +1129,17 @@ class VaultWindow(QMainWindow):
         if not self.current: return
         MediaDialog(self.current,self,rows=self.preview_sequence()).exec()
 
+    @staticmethod
+    def selected_place(text):
+        return text.partition(':')[2].strip() if text.casefold().startswith('place:') else ''
+
     def preview_sequence(self):
         text=self.search.text().strip()
-        named=self.catalog.has_named_person(text)
+        place=self.selected_place(text)
+        named=not place and self.catalog.has_named_person(text)
         if self.mode.currentIndex()!=0 or named:return list(self.model.rows)
         # Browsing/text filters can navigate beyond the first 500 loaded tiles.
-        return self.catalog.items(text=text,kind=['','photo','video'][self.kind.currentIndex()],
+        return self.catalog.items(text=text if not place else '',place=place,kind=['','photo','video'][self.kind.currentIndex()],
             source=self.source_filter.currentData(),year=self.year.currentData() or '',month=self.month.currentData() or '',
             favourite_only=self.view=='Favourites',limit=max(self.limit,self.catalog.count()))
 
@@ -952,13 +1154,20 @@ class VaultWindow(QMainWindow):
         box.setStandardButtons(QMessageBox.StandardButton.Ok|QMessageBox.StandardButton.Cancel); box.setDefaultButton(QMessageBox.StandardButton.Cancel)
         if box.exec()!=QMessageBox.StandardButton.Ok: return
         self.catalog.forget(None if all_sources else item.data(Qt.ItemDataRole.UserRole),keep.isChecked())
-        self.model.pixmaps.clear(); self.current=None; self.poster.clear(); self.preview_title.setText('Choose a memory'); self.metadata.setText('Add a folder to rebuild its cache.'); self.tag_edit.clear(); self.tag_edit.setEnabled(False); self.save_tag.setEnabled(False); self.open_button.setEnabled(False)
+        self.model.pixmaps.clear()
+        self.clear_current('Add a folder to rebuild its cache.')
+        self.load_sources(); self.refresh(); self.status.setText('Library cache cleared. Originals untouched.')
+
+    def clear_current(self, message='Select a photo or video to preview it.'):
+        self.current=None
+        self.poster.clear(); self.preview_title.setText('Choose a memory')
+        self.metadata.setText(message)
+        self.tag_edit.clear(); self.tag_edit.setEnabled(False); self.save_tag.setEnabled(False)
+        self.open_button.setEnabled(False); self.edit_button.setEnabled(False); self.repair_button.hide()
         self.actions.set_row(None)
-        self.edit_button.setEnabled(False)
         while self.face_row.count():
             control=self.face_row.takeAt(0)
             if control.widget(): control.widget().deleteLater()
-        self.load_sources(); self.refresh(); self.status.setText('Library cache cleared. Originals untouched.')
 
     def closeEvent(self,event):
         self.closing=True; self.timer.stop(); self.search_timer.stop()
@@ -1033,7 +1242,30 @@ def main():
             assert backup.is_file() and catalog.count()==1
             assert catalog.row(new['key'])['favourite'] and 'retained tag' in catalog.row(new['key'])['tags']
             assert len(catalog.people_search('Aine'))==1
-        (HOME/'installed-check.json').write_text(json.dumps({'native_imports':True,'offline_image_text_inference':True,'face_models':True,'photo_editor_export':True,'partial_person_search':True,'reconnect_original':True,'seconds':round(time.perf_counter()-started,3)}),encoding='utf-8')
+            with catalog.connect() as db:
+                db.execute('UPDATE media SET ai_done=1 WHERE key=?',(new['key'],))
+            portable=root/'labels.mvlabels'
+            assert export_labels(catalog,portable)['saved']==1
+            relocated=root/'relocated'; relocated.mkdir()
+            moved=relocated/'renamed.jpg'
+            moved.write_bytes(Path(new['path']).read_bytes())
+            restored=Catalog(root/'restored'); restored.add_source(relocated); Indexer(restored).scan()
+            counts,_=restore_labels(restored,portable)
+            assert counts['tags_added']==counts['names_added']==1
+            restore_labels(restored,portable,expected=counts)
+            row=restored.items()[0]
+            assert restored.faces(row['key'])[0]['name']=='Daphine Aine'
+            thumbnail=Path(row['thumb']); thumbnail.write_bytes(b'damaged')
+            repair_thumbnail(restored,row['key'])
+            with Image.open(thumbnail) as img:img.verify()
+            window=VaultWindow(restored.home)
+            preview=MediaDialog(restored.row(row['key']),window,rows=restored.items())
+            assert preview.delete_button.isEnabled() and preview.delete_button.objectName()=='deletePreview'
+            preview.close()
+            window.close()
+
+
+        (HOME/'installed-check.json').write_text(json.dumps({'native_imports':True,'offline_image_text_inference':True,'face_models':True,'photo_editor_export':True,'partial_person_search':True,'reconnect_original':True,'portable_labels':True,'thumbnail_repair':True,'preview_delete_button':True,'seconds':round(time.perf_counter()-started,3)}),encoding='utf-8')
         return 0
     app=QApplication(sys.argv); app.setApplicationName('Tweest MediaVault'); app.setStyle('Fusion')
     palette=QPalette()
@@ -1046,6 +1278,8 @@ def main():
         def snapshot():
             window.grab().save(str(out/'native-window.png')); print(f'Native window ready in {time.perf_counter()-window.started:.3f}s',flush=True); app.quit()
         QTimer.singleShot(1500,snapshot)
+    elif not os.environ.get('TWEEST_DATA'):
+        QTimer.singleShot(500,window.auto_ai)
     return app.exec()
 
 if __name__=='__main__':

@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import threading
+import tempfile
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -65,6 +66,8 @@ class Catalog:
             CREATE INDEX IF NOT EXISTS faces_person ON faces(person);
             CREATE TABLE IF NOT EXISTS folder_checks(path TEXT PRIMARY KEY,completed TEXT NOT NULL);
             ''')
+            if 'recycled' not in {r[1] for r in db.execute('PRAGMA table_info(media)')}:
+                db.execute('ALTER TABLE media ADD COLUMN recycled INTEGER NOT NULL DEFAULT 0')
             if 'folder_month' not in {r[1] for r in db.execute('PRAGMA table_info(media)')}:
                 db.execute("ALTER TABLE media ADD COLUMN folder_month TEXT NOT NULL DEFAULT ''")
                 # Upgrade cached paths only; keep all face embeddings and thumbnails.
@@ -111,13 +114,13 @@ class Catalog:
         with self.connect() as db:
             return db.execute('INSERT INTO sources(path) VALUES(?)', (path,)).lastrowid
 
-    def row(self, key):
+    def row(self, key, *, include_recycled=False):
         with self.connect() as db:
-            r = db.execute('SELECT media.*,COALESCE(annotations.tags,\'[]\') tags,EXISTS(SELECT 1 FROM favourites f WHERE f.key=media.key) favourite FROM media LEFT JOIN annotations USING(key) WHERE key=?', (key,)).fetchone()
+            r = db.execute('SELECT media.*,COALESCE(annotations.tags,\'[]\') tags,EXISTS(SELECT 1 FROM favourites f WHERE f.key=media.key) favourite FROM media LEFT JOIN annotations USING(key) WHERE key=? AND (recycled=0 OR ?)', (key, include_recycled)).fetchone()
             return dict(r) if r else None
 
-    def items(self, text='', kind='', source=None, year='', limit=500, offset=0, favourite_only=False, month='', count_only=False):
-        terms, args = [], []
+    def items(self, text='', kind='', source=None, year='', limit=500, offset=0, favourite_only=False, month='', count_only=False, place=''):
+        terms, args = ['m.recycled=0'], []
         if kind:
             terms.append('m.kind=?'); args.append(kind)
         if source:
@@ -128,6 +131,12 @@ class Catalog:
             terms.append("COALESCE(NULLIF(m.folder_month,''),substr(m.date,6,2))=?"); args.append(str(month).zfill(2))
         if favourite_only:
             terms.append('EXISTS(SELECT 1 FROM favourites f WHERE f.key=m.key)')
+        if place:
+            terms.append("""EXISTS(SELECT 1 FROM json_each(
+                CASE WHEN json_valid(a.tags) THEN a.tags ELSE '[]' END) tag
+                WHERE tag.type='text' AND lower(substr(tag.value,1,6))='place:'
+                AND trim(substr(tag.value,7)) = ? COLLATE NOCASE)""")
+            args.append(place)
         if text.strip():
             # Literal substring matching. User underscores and percent signs are not SQL wildcards.
             q = '%'+text.strip().replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%'
@@ -139,6 +148,18 @@ class Catalog:
             columns='m.key,m.source,m.path,m.name,m.kind,m.size,m.mtime,m.date,m.duration,m.width,m.height,m.thumb,m.error,m.ai_done'
             return [dict(r) for r in db.execute('SELECT '+columns+',COALESCE(a.tags,\'[]\') tags,EXISTS(SELECT 1 FROM favourites f WHERE f.key=m.key) favourite FROM media m LEFT JOIN annotations a ON a.key=m.key'+where+' ORDER BY m.date DESC,m.path LIMIT ? OFFSET ?', args+[limit, offset])]
 
+    def places(self):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute('''
+                SELECT MIN(place) AS name, COUNT(DISTINCT key) AS count FROM (
+                    SELECT m.key, trim(substr(tag.value,7)) AS place
+                    FROM media m JOIN annotations a ON a.key=m.key
+                    JOIN json_each(CASE WHEN json_valid(a.tags) THEN a.tags ELSE '[]' END) tag
+                    WHERE m.recycled=0 AND tag.type='text' AND lower(substr(tag.value,1,6))='place:'
+                )
+                WHERE place != '' GROUP BY place COLLATE NOCASE ORDER BY name COLLATE NOCASE
+            ''')]
+
     def set_favourite(self,key,value):
         with self.connect() as db:
             if value: db.execute('INSERT OR IGNORE INTO favourites SELECT key FROM media WHERE key=?',(key,))
@@ -146,7 +167,7 @@ class Catalog:
 
     def ai_pending(self):
         with self.connect() as db:
-            return db.execute("SELECT COUNT(*) FROM media WHERE kind='photo' AND error IS NULL AND ai_done=0").fetchone()[0]
+            return db.execute("SELECT COUNT(*) FROM media WHERE recycled=0 AND kind='photo' AND error IS NULL AND ai_done=0").fetchone()[0]
 
     def people_search(self,text,**filters):
         """Literal name/tag text hits first, then tentative faces, within all filters."""
@@ -164,7 +185,24 @@ class Catalog:
 
     def count(self):
         with self.connect() as db:
-            return db.execute('SELECT COUNT(*) FROM media').fetchone()[0]
+            return db.execute('SELECT COUNT(*) FROM media WHERE recycled=0').fetchone()[0]
+
+    def recycle(self, key, expected_path, expected_stamp, device, inode):
+        from media_actions import recycle_original
+
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute('SELECT path,size,mtime FROM media WHERE key=? AND recycled=0',(key,)).fetchone()
+            if not row or tuple(row) != (expected_path, *expected_stamp):
+                raise ValueError('The catalog entry changed. Open the item again.')
+            path=Path(row['path'])
+            if path.is_symlink() or not path.is_file():
+                raise ValueError('The original file is unavailable.')
+            info=path.stat()
+            if (info.st_size,info.st_mtime_ns,info.st_dev,info.st_ino)!=(*expected_stamp,device,inode):
+                raise ValueError('The original changed. Rescan its folder before deleting it.')
+            recycle_original(path.resolve(strict=True))
+            db.execute('UPDATE media SET recycled=1 WHERE key=?',(key,))
 
     def set_tags(self, key, tags):
         values = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
@@ -266,6 +304,34 @@ def make_thumbnail(path, output, kind):
     ImageOps.fit(image, (320, 320), method=Image.Resampling.LANCZOS).save(output, 'JPEG', quality=82)
     return width, height, duration, date
 
+def repair_thumbnail(catalog, key):
+    row = catalog.row(key)
+    if not row or not re.fullmatch(r'[0-9a-f]{64}', key):
+        raise ValueError('Select a media item first.')
+    original = Path(row['path'])
+    destination = catalog.thumbs / (key + '.jpg')
+    if (destination.resolve() == original.resolve()
+            or (destination.exists() and destination.samefile(original))):
+        raise ValueError('The thumbnail path points to the original.')
+    stamp = (row['size'], row['mtime'])
+    with tempfile.TemporaryDirectory(prefix='.thumbnail-', dir=catalog.thumbs) as staging:
+        temporary = Path(staging) / 'preview.jpg'
+        info = original.stat()
+        if (info.st_size, info.st_mtime_ns) != stamp:
+            raise ValueError('The original changed. Rescan its folder first.')
+        make_thumbnail(original, temporary, row['kind'])
+        with catalog.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current = db.execute('SELECT path,size,mtime FROM media WHERE key=?', (key,)).fetchone()
+            info = original.stat()
+            if (current is None or tuple(current) != (row['path'], *stamp)
+                    or (info.st_size, info.st_mtime_ns) != stamp):
+                raise ValueError('The original or its catalog entry changed. Rescan its folder first.')
+            temporary.replace(destination)
+            db.execute('UPDATE media SET thumb=? WHERE key=?', (str(destination), key))
+    return key
+
+
 class Indexer:
     def __init__(self, catalog, notify=lambda *args: None):
         self.catalog, self.notify = catalog, notify
@@ -310,8 +376,15 @@ class Indexer:
                     key = file_key(path)
                     try:
                         info = path.stat()
-                        old = self.catalog.row(key)
-                        if old and old['mtime'] == info.st_mtime_ns and old['size'] == info.st_size and not old['error'] and (self.catalog.thumbs/(key+'.jpg')).exists():
+                        old = self.catalog.row(key, include_recycled=True)
+                        unchanged = old and (old['size'], old['mtime']) == (info.st_size, info.st_mtime_ns)
+                        if unchanged and old['recycled']:
+                            # A Recycle Bin restore at the original path revives its saved labels.
+                            with self.catalog.connect() as db:
+                                db.execute('UPDATE media SET recycled=0 WHERE key=?',(key,))
+                            changed += 1
+                        if unchanged and (old['recycled'] or
+                                          (not old['error'] and (self.catalog.thumbs/(key+'.jpg')).exists())):
                             processed += 1
                             if processed%100==0:self.notify('progress',f'{processed:,} checked · {changed:,} updated · {errors:,} unsupported')
                             continue
@@ -329,7 +402,7 @@ class Indexer:
                         with self.catalog.connect() as db:
                             db.execute('DELETE FROM faces WHERE media_key=?', (key,))
                             db.execute('''INSERT INTO media(key,source,path,name,kind,size,mtime,date,duration,width,height,thumb,error,folder_month,folder_year) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                            ON CONFLICT(key) DO UPDATE SET source=excluded.source,size=excluded.size,mtime=excluded.mtime,date=excluded.date,duration=excluded.duration,width=excluded.width,height=excluded.height,thumb=excluded.thumb,error=excluded.error,folder_month=excluded.folder_month,folder_year=excluded.folder_year,embedding=NULL,ai_done=0''',
+                            ON CONFLICT(key) DO UPDATE SET source=excluded.source,size=excluded.size,mtime=excluded.mtime,date=excluded.date,duration=excluded.duration,width=excluded.width,height=excluded.height,thumb=excluded.thumb,error=excluded.error,folder_month=excluded.folder_month,folder_year=excluded.folder_year,embedding=NULL,ai_done=0,recycled=0''',
                             (key, source['id'], str(path), path.name, kind, info.st_size, info.st_mtime_ns, date, duration, width, height, str(output) if not error else '', error,folder_month(path),folder_year(path)))
                         changed += 1; processed += 1
                         self.notify('progress', f'{processed:,} checked · {changed:,} updated · {errors:,} unsupported')
@@ -340,4 +413,3 @@ class Indexer:
             else:
                 with self.catalog.connect() as db:db.execute('INSERT OR REPLACE INTO folder_checks VALUES(?,?)',(str(root.resolve()),datetime.now().isoformat()))
         self.notify('done', f'Scan finished · {processed:,} checked · {changed:,} updated · {errors:,} unsupported')
-

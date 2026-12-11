@@ -41,3 +41,6 @@ Ready-to-use*/
 Phone-app-*/
 release/
 dist/
+
+# Private label backups
+*.mvlabels

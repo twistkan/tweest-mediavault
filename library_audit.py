@@ -27,7 +27,7 @@ def inventory(root,cache,stop=lambda:False):
 
 def audit_library(catalog,stop=lambda:False):
     with catalog.connect() as db:
-        cached={os.path.normcase(r['path']):(r['size'],r['mtime']) for r in db.execute('SELECT path,size,mtime FROM media')}
+        cached={os.path.normcase(r['path']):(r['size'],r['mtime']) for r in db.execute('SELECT path,size,mtime FROM media WHERE recycled=0')}
     missing=changed=0; roots=set(); issues=[]
     for source in catalog.sources():
         root=Path(source['path']).resolve(); files,errors=inventory(root,catalog.home,stop); issues.extend(errors)
@@ -52,7 +52,7 @@ def file_hash(path,stop):
 def prepare_imports(catalog,paths,stop=lambda:False):
     """Skip unchanged paths and exact copies; changed/new media still gets scanned."""
     with catalog.connect() as db:
-        cached={os.path.normcase(r['path']):(r['size'],r['mtime']) for r in db.execute('SELECT path,size,mtime FROM media')}
+        cached={os.path.normcase(r['path']):(r['size'],r['mtime']) for r in db.execute('SELECT path,size,mtime FROM media WHERE recycled=0')}
         known=[r[0] for r in db.execute('SELECT path FROM folder_checks')]
     candidates=list(dict.fromkeys(known+[s['path'] for s in catalog.sources()]))
     accepted=[]; skipped=[]; errors=[]; seen=set()

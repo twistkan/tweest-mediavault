@@ -9,7 +9,7 @@ def candidates(catalog,key):
     old=catalog.row(key)
     if not old or Path(old['path']).is_file():return []
     with catalog.connect() as db:
-        rows=db.execute('SELECT key,path FROM media WHERE key!=? AND name=? COLLATE NOCASE AND size=? AND kind=? ORDER BY path',
+        rows=db.execute('SELECT key,path FROM media WHERE recycled=0 AND key!=? AND name=? COLLATE NOCASE AND size=? AND kind=? ORDER BY path',
             (key,old['name'],old['size'],old['kind'])).fetchall()
     return [dict(row) for row in rows if Path(row['path']).is_file()]
 
@@ -18,8 +18,8 @@ def reconnect(catalog,old_key,new_key):
     """Only call after the user confirms the candidate depicts the same media."""
     if old_key==new_key:raise ValueError('Choose another indexed file.')
     def validate(db):
-        old=db.execute('SELECT * FROM media WHERE key=?',(old_key,)).fetchone()
-        new=db.execute('SELECT * FROM media WHERE key=?',(new_key,)).fetchone()
+        old=db.execute('SELECT * FROM media WHERE recycled=0 AND key=?',(old_key,)).fetchone()
+        new=db.execute('SELECT * FROM media WHERE recycled=0 AND key=?',(new_key,)).fetchone()
         if not old or not new:raise ValueError('The library changed. Choose the photo again.')
         if Path(old['path']).is_file():raise ValueError('The original is available again; no reconnection is needed.')
         if not Path(new['path']).is_file():raise FileNotFoundError('The chosen copy is no longer available.')
