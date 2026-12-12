@@ -11,12 +11,12 @@ import time
 from collections import OrderedDict
 from datetime import date
 
-from PySide6.QtCore import Qt, QSize, QTimer, Signal, QObject, QAbstractListModel, QModelIndex, QRect, QEvent,QStandardPaths
+from PySide6.QtCore import Qt, QSize, QTimer, Signal, QObject, QAbstractListModel, QModelIndex, QRect, QEvent,QStandardPaths,QDate
 from PySide6.QtGui import QColor, QPalette, QPixmap, QIcon, QPainter, QFont, QImageReader
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton,
     QLineEdit, QComboBox, QHBoxLayout, QVBoxLayout, QListView, QAbstractItemView,
     QStyledItemDelegate, QStackedWidget, QListWidget, QListWidgetItem, QFileDialog,
-    QMessageBox, QCheckBox, QInputDialog, QDialog, QSlider, QScrollArea,QGridLayout,QMenu,QSizePolicy,QStyle,QStyleOptionSlider)
+    QMessageBox, QCheckBox, QInputDialog, QDialog, QSlider, QScrollArea,QGridLayout,QMenu,QSizePolicy,QStyle,QStyleOptionSlider,QDateEdit,QDialogButtonBox)
 from vault_core import Catalog, Indexer, MONTH_NAMES, repair_thumbnail
 from label_backup import EXTENSION, export_labels, restore_labels
 from library_audit import audit_library,prepare_imports,log_event
@@ -343,7 +343,11 @@ class MediaDialog(QDialog):
         navigation.addWidget(self.zoom_controls); layout.addLayout(navigation)
         self.surface=QStackedWidget(); self.surface.addWidget(self.photo_view); layout.addWidget(self.surface,1)
         self.media_note=label('','muted'); layout.addWidget(self.media_note); self.media_note.hide()
-        self.path_label=label('','muted'); self.path_label.setWordWrap(True); layout.addWidget(self.path_label)
+        details=QHBoxLayout()
+        self.path_label=label('','muted'); self.path_label.setWordWrap(True); details.addWidget(self.path_label,1)
+        self.date_button=button('Set date taken…',self.edit_date_taken)
+        self.date_button.setAutoDefault(False); details.addWidget(self.date_button)
+        layout.addLayout(details)
         self.actions=PreviewActions(None,parent,self); layout.addWidget(self.actions)
         self.show_media(row)
         QApplication.instance().installEventFilter(self)
@@ -406,7 +410,7 @@ class MediaDialog(QDialog):
         from PySide6.QtCore import QUrl
         self.video_wheel_delta=0
         if self.player:self.player.stop(); self.player.setSource(QUrl())
-        self.row=row; self.setWindowTitle(row['name']); self.path_label.setText(row['path']); self.actions.set_row(row)
+        self.row=row; self.setWindowTitle(row['name']); self.update_date_caption(row); self.actions.set_row(row)
         self.edit_button.setEnabled(row['kind']=='photo')
         self.delete_button.setEnabled(Path(row['path']).is_file())
         self.counter.setText(f'{self.position+1:,} / {len(self.keys):,}')
@@ -486,6 +490,17 @@ class MediaDialog(QDialog):
         self.owner.refresh()
         self.owner.load_people()
         self.owner.status.setText('Moved to the Windows Recycle Bin.')
+
+    def update_date_caption(self,row):
+        self.date_button.setVisible(row['kind']=='photo')
+        correction=f"  ·  Date taken: {row['manual_date']} (manual)" if row.get('manual_date') else ''
+        self.path_label.setText(row['path']+correction)
+
+    def edit_date_taken(self):
+        row=self.owner.edit_photo_date(self.row,self)
+        if row:
+            self.row=row
+            self.update_date_caption(row)
 
     def edit_photo(self):open_photo_editor(self.row,self.owner,self)
 
@@ -567,7 +582,13 @@ class VaultWindow(QMainWindow):
         heading.addWidget(button('Rescan',self.start_scan)); self.pause_button=button('Pause',self.pause_job); self.pause_button.setEnabled(False); heading.addWidget(self.pause_button); main.addLayout(heading)
         filters=QHBoxLayout(); self.kind=QComboBox(); self.kind.addItems(['Everything','Photos','Videos']); filters.addWidget(self.kind)
         self.source_filter=QComboBox(); filters.addWidget(self.source_filter,1)
-        self.year=QComboBox(); self.year.addItem('All years',''); filters.addWidget(self.year)
+        self.year=QComboBox()
+        self.year.setAccessibleName('Filter by year')
+        self.year.setToolTip('Filter by year. Scroll to see older years.')
+        self.year.setStyleSheet('QComboBox { combobox-popup: 0; }')
+        self.year.setMaxVisibleItems(14)
+        self.year.view().setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.year.addItem('All years',''); filters.addWidget(self.year)
         self.month=QComboBox(); self.month.addItem('All months','')
         for number,name in enumerate(MONTH_NAMES,1):self.month.addItem(name,f'{number:02}')
         self.month.setAccessibleName('Filter by month'); self.month.setToolTip('Month folder, or media date when no month folder is recognised')
@@ -589,14 +610,21 @@ class VaultWindow(QMainWindow):
         actions=QHBoxLayout(); self.save_tag=button('Save tags',self.save_tags,True); self.open_button=button('Open preview',self.open_preview)
         self.edit_button=button('Edit a copy…',lambda:open_photo_editor(self.current,self,self)); self.edit_button.setIcon(menu_icon('edit'))
         self.repair_button=button('Repair thumbnail',self.repair_selected_thumbnail); self.repair_button.hide()
+        self.date_button=button('Set date taken…',lambda:self.edit_photo_date(self.current,self))
+        self.date_button.hide()
         actions.addWidget(self.save_tag); actions.addWidget(self.open_button); actions.addWidget(self.edit_button)
-        actions.addWidget(self.repair_button); actions.addStretch(); details.addLayout(actions)
+        actions.addWidget(self.date_button); actions.addWidget(self.repair_button); actions.addStretch(); details.addLayout(actions)
         self.face_row=QHBoxLayout(); details.addLayout(self.face_row); previewrow.addLayout(details,1); main.addWidget(self.preview)
         self.actions=PreviewActions(None,self); details.addWidget(self.actions)
         hint=label('Tags describe a photo. Name a person to find matching faces — offline.','muted'); hint.setWordWrap(True); details.addWidget(hint)
         self.pages=QStackedWidget(); main.addWidget(self.pages,1)
         library=QWidget(); lib=QVBoxLayout(library); lib.setContentsMargins(0,0,0,0)
         countrow=QHBoxLayout(); self.count_label=label('','muted'); countrow.addWidget(self.count_label,1)
+        self.gallery_size_button=QPushButton('Expand gallery',library)
+        self.gallery_size_button.setCheckable(True)
+        self.gallery_size_button.setToolTip('Hide In Focus and give the media grid more room')
+        self.gallery_size_button.toggled.connect(self.update_gallery_size)
+        countrow.addWidget(self.gallery_size_button)
         self.clear_filters=button('Show all media',self.reset_filters); countrow.addWidget(self.clear_filters); lib.addLayout(countrow)
         self.grid=QListView(); self.model=LibraryModel(); self.grid.setModel(self.model); self.grid.setItemDelegate(TileDelegate(self.grid)); self.grid.setViewMode(QListView.ViewMode.IconMode); self.grid.setResizeMode(QListView.ResizeMode.Adjust); self.grid.setMovement(QListView.Movement.Static); self.grid.setSpacing(5); self.grid.setGridSize(QSize(167,213)); self.grid.setUniformItemSizes(True); self.grid.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection); self.grid.clicked.connect(self.select); self.grid.doubleClicked.connect(lambda *_:self.open_preview()); lib.addWidget(self.grid,1)
         self.more=button('Load next 500',self.load_more); lib.addWidget(self.more); self.pages.addWidget(library)
@@ -637,18 +665,31 @@ class VaultWindow(QMainWindow):
                 text=Path(source['path']).name if widget is self.source_list else source['path']
                 item=QListWidgetItem(text); item.setData(Qt.ItemDataRole.UserRole,source['id']); item.setToolTip(source['path']); widget.addItem(item)
         index=self.source_filter.findData(previous); self.source_filter.setCurrentIndex(max(0,index)); self.source_filter.blockSignals(False)
-        current=self.year.currentData(); self.year.blockSignals(True); self.year.clear(); self.year.addItem('All years','')
-        with self.catalog.connect() as db:
-            for row in db.execute("SELECT DISTINCT COALESCE(NULLIF(folder_year,''),substr(date,1,4)) year FROM media WHERE recycled=0 AND date IS NOT NULL ORDER BY year DESC"):
-                self.year.addItem(row[0],row[0])
-        self.year.setCurrentIndex(max(0,self.year.findData(current))); self.year.blockSignals(False)
+        self.load_years()
+
+    def load_years(self):
+        current=self.year.currentData()
+        self.year.blockSignals(True)
+        self.year.clear()
+        self.year.addItem('All years','')
+        for year in self.catalog.years():
+            self.year.addItem(year,year)
+        self.year.setCurrentIndex(max(0,self.year.findData(current)))
+        self.year.blockSignals(False)
+
+    def update_gallery_size(self):
+        expanded=self.gallery_size_button.isChecked()
+        self.preview.setVisible(self.pages.currentIndex()==0 and not expanded)
+        self.gallery_size_button.setText('Restore gallery' if expanded else 'Expand gallery')
+        self.gallery_size_button.setToolTip('Show the In Focus panel again' if expanded else
+                                            'Hide In Focus and give the media grid more room')
 
     def change_view(self,name):
         self.view=name
         for n,item in self.nav.items(): item.setChecked(n==name); item.setIcon(menu_icon(n,n==name))
         self.heading.setText({'Library':'Your memories, together.','People':'People & Places'}.get(name,name))
         self.pages.setCurrentIndex(1 if name=='Folders' else 2 if name=='People' else 0)
-        self.preview.setVisible(name not in ['Folders','People'])
+        self.update_gallery_size()
         if name=='People': self.load_people(); self.load_places()
         if name in ['Photos','Videos','Library','Favourites']:
             self.kind.blockSignals(True); self.kind.setCurrentIndex({'Library':0,'Favourites':0,'Photos':1,'Videos':2}[name]); self.kind.blockSignals(False)
@@ -733,11 +774,12 @@ class VaultWindow(QMainWindow):
                      lambda result:self.confirm_label_restore(selected,result[0]),kind='labels')
 
     def confirm_label_restore(self,selected,counts):
-        summary=(f"{counts['tags_added']:,} tags and {counts['names_added']:,} face labels to add.\n"
+        summary=(f"{counts['tags_added']:,} tags, {counts['names_added']:,} face labels and "
+                 f"{counts['dates_added']:,} date corrections to add.\n"
                  f"{counts['labels_already_present']:,} face labels already present.\n"
                  f"{counts['unmatched_items']:,} media entries had no unique matching file.\n"
                  f"{counts['faces_skipped']:,} face labels skipped because a detection or saved name differs.")
-        if not (counts['tags_added'] or counts['names_added']):
+        if not (counts['tags_added'] or counts['names_added'] or counts['dates_added']):
             self.status.setText('Label restore preview finished.')
             QMessageBox.information(self,'Label restore preview',summary)
             return
@@ -754,7 +796,8 @@ class VaultWindow(QMainWindow):
     def labels_restored(self,result):
         counts,_=result
         self.load_people(); self.load_places(); self.refresh()
-        self.status.setText(f"Restored {counts['tags_added']:,} tags and {counts['names_added']:,} face labels.")
+        self.status.setText(f"Restored {counts['tags_added']:,} tags, {counts['names_added']:,} face labels and "
+                            f"{counts['dates_added']:,} date corrections.")
 
     def add_folder(self):
         if self.busy(): return
@@ -1024,13 +1067,55 @@ class VaultWindow(QMainWindow):
         self.current=row; self.preview_title.setText(row['name'])
         self.actions.set_row(row)
         self.edit_button.setEnabled(row['kind']=='photo')
-        self.metadata.setText(f"{row['kind'].title()} · {row['date']} · {row['width']} × {row['height']}"+(' · '+duration(row['duration']) if row['kind']=='video' else '')+(f"\n{row['error']}" if row['error'] else ''))
+        self.date_button.setVisible(row['kind']=='photo')
+        date_text=row['date'] or 'Date unavailable'
+        if row.get('manual_date'):date_text+=' (manual)'
+        self.metadata.setText(f"{row['kind'].title()} · {date_text} · {row['width']} × {row['height']}"+(' · '+duration(row['duration']) if row['kind']=='video' else '')+(f"\n{row['error']}" if row['error'] else ''))
         if possible:self.metadata.setText('Possible face match · please review\n'+self.metadata.text())
         pixmap=QPixmap(row['thumb']) if row['thumb'] else QPixmap()
         self.poster.setPixmap(pixmap.scaled(210,170,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
         self.repair_button.setVisible(pixmap.isNull() and Path(row['path']).is_file())
         self.tag_edit.setEnabled(True); self.save_tag.setEnabled(True); self.open_button.setEnabled(True); self.tag_edit.setText(', '.join(json.loads(row['tags'])))
         self.update_faces(row)
+
+    def edit_photo_date(self,row,parent):
+        if not row or row['kind']!='photo':return None
+        dialog=QDialog(parent)
+        dialog.setWindowTitle('Set date taken')
+        layout=QVBoxLayout(dialog)
+        layout.addWidget(label('This changes the date in your MediaVault library.'))
+        date_input=QDateEdit(dialog)
+        date_input.setAccessibleName('Date taken')
+        date_input.setDisplayFormat('yyyy-MM-dd')
+        date_input.setDateRange(QDate(1,1,1),QDate(9999,12,31))
+        date_input.setCalendarPopup(True)
+        current=QDate.fromString(row['date'] or '',Qt.DateFormat.ISODate)
+        date_input.setDate(current if current.isValid() else QDate.currentDate())
+        layout.addWidget(date_input)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        if row.get('manual_date'):
+            reset=buttons.addButton('Use original date',QDialogButtonBox.ButtonRole.ResetRole)
+            reset.clicked.connect(lambda:dialog.done(2))
+        layout.addWidget(buttons)
+        date_input.setFocus()
+        decision=dialog.exec()
+        if decision==QDialog.DialogCode.Rejected:return None
+        value=None if decision==2 else date_input.date().toString(Qt.DateFormat.ISODate)
+        try:
+            self.catalog.set_photo_date(row['key'],value)
+        except (ValueError,sqlite3.Error) as error:
+            QMessageBox.warning(parent,'Could not set date',str(error))
+            return None
+        self.load_years()
+        if self.current and self.current['key']==row['key']:
+            draft_tags=self.tag_edit.text()
+            self.update_preview()
+            self.tag_edit.setText(draft_tags)
+        self.refresh()
+        self.status.setText('Using the original date.' if value is None else f'Date taken set to {value}.')
+        return self.catalog.row(row['key'])
 
     def repair_selected_thumbnail(self):
         if not self.current or self.busy():return
@@ -1163,7 +1248,7 @@ class VaultWindow(QMainWindow):
         self.poster.clear(); self.preview_title.setText('Choose a memory')
         self.metadata.setText(message)
         self.tag_edit.clear(); self.tag_edit.setEnabled(False); self.save_tag.setEnabled(False)
-        self.open_button.setEnabled(False); self.edit_button.setEnabled(False); self.repair_button.hide()
+        self.open_button.setEnabled(False); self.edit_button.setEnabled(False); self.repair_button.hide(); self.date_button.hide()
         self.actions.set_row(None)
         while self.face_row.count():
             control=self.face_row.takeAt(0)
@@ -1255,17 +1340,35 @@ def main():
             restore_labels(restored,portable,expected=counts)
             row=restored.items()[0]
             assert restored.faces(row['key'])[0]['name']=='Daphine Aine'
+            restored.set_photo_date(row['key'],'2002-12-15')
+            assert restored.items(year='2002',month='12')[0]['date']=='2002-12-15'
+            assert '2002' in restored.years()
+            dated=relocated/'dated.jpg'
+            exif=Image.Exif()
+            exif[36867]='1998:12:05 12:00:00'
+            Image.new('RGB',(30,20),'blue').save(dated,exif=exif)
+            Indexer(restored).scan()
+            assert '1998' in restored.years()
+            assert restored.items(year='1998',month='12')[0]['name']=='dated.jpg'
+
+
             thumbnail=Path(row['thumb']); thumbnail.write_bytes(b'damaged')
             repair_thumbnail(restored,row['key'])
             with Image.open(thumbnail) as img:img.verify()
             window=VaultWindow(restored.home)
+            window.gallery_size_button.click()
+            assert window.preview.isHidden() and window.gallery_size_button.text()=='Restore gallery'
+            window.gallery_size_button.click()
+            assert not window.preview.isHidden()
+
             preview=MediaDialog(restored.row(row['key']),window,rows=restored.items())
             assert preview.delete_button.isEnabled() and preview.delete_button.objectName()=='deletePreview'
+            assert preview.date_button.text()=='Set date taken…'
             preview.close()
             window.close()
 
 
-        (HOME/'installed-check.json').write_text(json.dumps({'native_imports':True,'offline_image_text_inference':True,'face_models':True,'photo_editor_export':True,'partial_person_search':True,'reconnect_original':True,'portable_labels':True,'thumbnail_repair':True,'preview_delete_button':True,'seconds':round(time.perf_counter()-started,3)}),encoding='utf-8')
+        (HOME/'installed-check.json').write_text(json.dumps({'native_imports':True,'offline_image_text_inference':True,'face_models':True,'photo_editor_export':True,'partial_person_search':True,'reconnect_original':True,'portable_labels':True,'thumbnail_repair':True,'preview_delete_button':True,'manual_photo_dates':True,'capture_year_filter':True,'gallery_size_toggle':True,'seconds':round(time.perf_counter()-started,3)}),encoding='utf-8')
         return 0
     app=QApplication(sys.argv); app.setApplicationName('Tweest MediaVault'); app.setStyle('Fusion')
     palette=QPalette()

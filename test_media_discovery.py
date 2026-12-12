@@ -57,6 +57,65 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(window.model.rowCount(),1)
         finally:window.close()
 
+    def test_expand_and_restore_gallery_keeps_filters_selection_and_draft(self):
+        Indexer(self.cat).scan()
+        window=VaultWindow(self.root/'cache')
+        try:
+            window.resize(1250,900)
+            window.show()
+            window.search.setText('new')
+            window.year.setCurrentIndex(window.year.findData('2026'))
+            window.month.setCurrentIndex(window.month.findData('01'))
+            window.search_timer.stop()
+            window.refresh()
+            index=window.model.index(0,0)
+            window.grid.setCurrentIndex(index)
+            window.select(index)
+            key=window.current['key']
+            window.tag_edit.setText('unsaved draft')
+            APP.processEvents()
+            before=window.grid.height()
+            resets=QSignalSpy(window.model.modelReset)
+
+            window.gallery_size_button.click()
+            APP.processEvents()
+            self.assertTrue(window.preview.isHidden())
+            self.assertEqual(window.gallery_size_button.text(),'Restore gallery')
+            self.assertGreater(window.grid.height(),before)
+            self.assertEqual(window.model.rowCount(),1)
+            self.assertEqual(window.grid.currentIndex().row(),index.row())
+            self.assertEqual(window.current['key'],key)
+
+            window.gallery_size_button.click()
+            APP.processEvents()
+            self.assertTrue(window.preview.isVisible())
+            self.assertEqual(window.gallery_size_button.text(),'Expand gallery')
+            self.assertEqual(window.grid.height(),before)
+            self.assertEqual(window.search.text(),'new')
+            self.assertEqual(window.year.currentData(),'2026')
+            self.assertEqual(window.month.currentData(),'01')
+            self.assertEqual(window.tag_edit.text(),'unsaved draft')
+            self.assertEqual(resets.count(),0)
+        finally:
+            window.close()
+
+    def test_gallery_state_survives_switching_to_other_views(self):
+        window=VaultWindow(self.root/'cache')
+        try:
+            window.show()
+            window.gallery_size_button.click()
+            for view in ('Folders','People'):
+                window.change_view(view)
+                self.assertFalse(window.gallery_size_button.isVisible())
+                self.assertTrue(window.preview.isHidden())
+                window.change_view('Photos')
+                self.assertTrue(window.gallery_size_button.isVisible())
+                self.assertTrue(window.preview.isHidden())
+            window.gallery_size_button.click()
+            self.assertTrue(window.preview.isVisible())
+        finally:
+            window.close()
+
     def test_pagination_reports_all_matching_and_appends_without_reset(self):
         Indexer(self.cat).scan()
         with self.cat.connect() as db:

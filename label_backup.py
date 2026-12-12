@@ -13,7 +13,7 @@ APPLICATION_ID = 0x4D564C42
 EXTENSION = '.mvlabels'
 SCHEMA = """
 CREATE TABLE media(key TEXT PRIMARY KEY,path TEXT,size INTEGER,mtime INTEGER,kind TEXT,
-                   ai_done INTEGER,embedding BLOB,digest BLOB);
+                   ai_done INTEGER,embedding BLOB,digest BLOB,manual_date TEXT);
 CREATE TABLE annotations(key TEXT PRIMARY KEY,tags TEXT);
 CREATE TABLE people(id INTEGER PRIMARY KEY,name TEXT);
 CREATE TABLE faces(id INTEGER PRIMARY KEY,media_key TEXT,person INTEGER,
@@ -50,7 +50,7 @@ def export_labels(catalog, destination, stop=lambda: False):
             source.execute('BEGIN')
             backup.executescript(SCHEMA)
             backup.execute(f'PRAGMA application_id={APPLICATION_ID}')
-            backup.execute('PRAGMA user_version=1')
+            backup.execute('PRAGMA user_version=2')
             for item in labelled_items(source):
                 if stop():
                     raise InterruptedError('Label backup cancelled.')
@@ -60,8 +60,9 @@ def export_labels(catalog, destination, stop=lambda: False):
                     continue
                 # Store only the content fingerprint, size and type for matching.
                 key = str(counts['saved'] + 1)
-                backup.execute('INSERT INTO media VALUES(?,?,?,?,?,?,?,?)',
-                               (key, '', item['size'], 0, item['kind'], item['ai_done'], item['embedding'], digest))
+                backup.execute('INSERT INTO media VALUES(?,?,?,?,?,?,?,?,?)',
+                               (key, '', item['size'], 0, item['kind'], item['ai_done'],
+                                item['embedding'], digest, item['manual_date']))
                 if item['tags']:
                     backup.execute('INSERT INTO annotations VALUES(?,?)', (key, item['tags']))
                 faces = source.execute('''
@@ -91,7 +92,7 @@ def export_labels(catalog, destination, stop=lambda: False):
 
 def portable_matches(backup, current, stop):
     if (backup.execute('PRAGMA application_id').fetchone()[0] != APPLICATION_ID
-            or backup.execute('PRAGMA user_version').fetchone()[0] != 1):
+            or backup.execute('PRAGMA user_version').fetchone()[0] not in (1, 2)):
         raise ValueError('Choose a MediaVault label backup (.mvlabels).')
     tables = {row[0] for row in backup.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
     if not {'media', 'annotations', 'people', 'faces'} <= tables:

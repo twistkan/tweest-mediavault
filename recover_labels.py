@@ -7,6 +7,8 @@ import sqlite3
 import subprocess
 import tempfile
 
+from vault_core import validated_photo_date
+
 
 def open_catalog(path, *, writable=False):
     path = Path(path).resolve(strict=True)
@@ -35,19 +37,21 @@ def assign_name(db, face_id, name, feature):
 def labelled_items(db):
     columns = {row[1] for row in db.execute('PRAGMA table_info(media)')}
     active = 'm.recycled=0 AND ' if 'recycled' in columns else ''
+    manual_date = 'm.manual_date' if 'manual_date' in columns else 'NULL'
     return db.execute(f"""
-        SELECT m.key,m.path,m.size,m.mtime,m.kind,m.ai_done,m.embedding,a.tags
+        SELECT m.key,m.path,m.size,m.mtime,m.kind,m.ai_done,m.embedding,a.tags,{manual_date} AS manual_date
         FROM media m LEFT JOIN annotations a USING(key)
         WHERE {active}((a.tags IS NOT NULL AND a.tags != '[]') OR EXISTS (
             SELECT 1 FROM faces f JOIN people p ON p.id=f.person
-            WHERE f.media_key=m.key AND f.confirmed=1 AND trim(p.name)!=''))
+            WHERE f.media_key=m.key AND f.confirmed=1 AND trim(p.name)!='') OR {manual_date} IS NOT NULL)
         ORDER BY m.key
     """)
 
 
 def merge(old, current, matches=None):
     counts = dict(tags_added=0, names_added=0, labels_already_present=0,
-                  unmatched_items=0, faces_skipped=0)
+                  unmatched_items=0, faces_skipped=0, dates_added=0)
+    supports_dates = 'manual_date' in {r[1] for r in current.execute('PRAGMA table_info(media)')}
     for item in labelled_items(old):
         if matches is None:
             target = current.execute(
@@ -64,6 +68,13 @@ def merge(old, current, matches=None):
             counts['unmatched_items'] += 1
             continue
         key = target['key']
+        if supports_dates and item['manual_date'] and item['kind']=='photo':
+            value = validated_photo_date(item['manual_date'])
+            changed = current.execute(
+                "UPDATE media SET manual_date=? WHERE key=? AND kind='photo' AND manual_date IS NULL",
+                (value, key),
+            )
+            counts['dates_added'] += changed.rowcount
         existing = current.execute('SELECT tags FROM annotations WHERE key=?', (key,)).fetchone()
         existing_tags = tags(existing[0]) if existing else []
         additions = list(dict.fromkeys(tag for tag in tags(item['tags'] or '[]') if tag not in existing_tags))
@@ -148,7 +159,7 @@ def migrate(old_path, current_path, *, expected=None, match=None):
             if counts != expected:
                 raise ValueError('The results changed. Preview the merge again.')
             backup = None
-            if counts['tags_added'] or counts['names_added']:
+            if counts['tags_added'] or counts['names_added'] or counts['dates_added']:
                 backup_dir = current_path.parent / 'recovery-backups'
                 backup_dir.mkdir(exist_ok=True)
                 with tempfile.NamedTemporaryFile(dir=backup_dir, prefix='before-label-merge-',
@@ -202,11 +213,12 @@ def main():
             summary = '\n'.join([
                 f"Photo and video tags to add: {counts['tags_added']}",
                 f"Saved face names to add: {counts['names_added']}",
+                f"Date corrections to add: {counts['dates_added']}",
                 f"Face names already present: {counts['labels_already_present']}",
                 f"Old media entries without a matching current file record: {counts['unmatched_items']}",
                 f"Face labels skipped because the detection differs or a name conflicts: {counts['faces_skipped']}",
             ])
-            if not (counts['tags_added'] or counts['names_added']):
+            if not (counts['tags_added'] or counts['names_added'] or counts['dates_added']):
                 messagebox.showinfo('Label merge preview', summary, parent=root)
                 return
             if not messagebox.askyesno('Apply label merge?', summary + '\n\n'

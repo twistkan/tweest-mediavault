@@ -52,8 +52,8 @@ def reconnect(catalog,old_key,new_key):
                     (face['person'],face['confirmed'],compatible['id']))
                 db.execute('DELETE FROM faces WHERE id=?',(face['id'],))
             else:db.execute('UPDATE faces SET media_key=? WHERE id=?',(new_key,face['id']))
-        db.execute('UPDATE media SET embedding=COALESCE(embedding,?),ai_done=MAX(ai_done,?) WHERE key=?',
-            (old['embedding'],old['ai_done'],new_key))
+        db.execute('UPDATE media SET embedding=COALESCE(embedding,?),ai_done=MAX(ai_done,?),manual_date=COALESCE(manual_date,?) WHERE key=?',
+            (old['embedding'],old['ai_done'],old['manual_date'],new_key))
         db.execute('DELETE FROM annotations WHERE key=?',(old_key,))
         db.execute('DELETE FROM favourites WHERE key=?',(old_key,))
         db.execute('DELETE FROM media WHERE key=?',(old_key,))

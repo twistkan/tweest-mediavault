@@ -2,6 +2,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from PIL import Image
 from PySide6.QtWidgets import QApplication
 from vault_core import Catalog,Indexer,file_key,folder_month
@@ -36,6 +37,58 @@ class MonthFilterTests(unittest.TestCase):
         with self.cat.connect() as db:
             db.execute("UPDATE media SET folder_month='',date='2005-07-04' WHERE key=?",(file_key(self.paths[0]),))
         self.assertEqual(len(self.cat.items(year='2005',month='07')),1)
+
+    def test_capture_date_overrides_archive_folder_and_backfills_without_reindexing(self):
+        photo = self.paths[1].with_name('archive-photo.jpg')
+        exif = Image.Exif()
+        exif[36867] = '2002:12:15 12:00:00'
+        Image.new('RGB',(80,60),'blue').save(photo,exif=exif)
+        Indexer(self.cat).scan()
+        key = file_key(photo)
+        self.assertEqual([row['key'] for row in self.cat.items(year='2002',month='12')],[key])
+        self.assertNotIn(key,[row['key'] for row in self.cat.items(year='2005',month='03')])
+        thumb = Path(self.cat.row(key)['thumb'])
+        stamp = thumb.stat().st_mtime_ns
+        self.cat.set_tags(key,['keep'])
+        with self.cat.connect() as db:
+            db.execute('UPDATE media SET ai_done=1,embedding=? WHERE key=?',(b'keep',key))
+            db.execute('ALTER TABLE media DROP COLUMN taken_date')
+        upgraded = Catalog(self.root/'cache')
+        self.assertNotIn('2002',upgraded.years())
+        Indexer(upgraded).scan()
+        self.assertIn('2002',upgraded.years())
+        row = upgraded.row(key)
+        self.assertEqual(row['taken_date'],'2002-12-15')
+        self.assertEqual(row['embedding'],b'keep')
+        self.assertIn('keep',row['tags'])
+        self.assertEqual(thumb.stat().st_mtime_ns,stamp)
+
+    def test_year_popup_can_scroll_to_every_indexed_year_after_scan(self):
+        window = VaultWindow(self.root/'cache')
+        window.show()
+        try:
+            for year in range(2002,2025):
+                exif = Image.Exif()
+                exif[36867] = f'{year}:12:15 12:00:00'
+                Image.new('RGB',(40,30),'blue').save(self.photos/f'{year}.jpg',exif=exif)
+            Indexer(self.cat).scan()
+            window.job_kind = 'scan'
+            with patch.object(window,'models_ready',return_value=False), patch.object(window,'check_folders'):
+                window.on_result(None)
+            APP.processEvents()
+            self.assertEqual(window.year.count(),24)
+            self.assertEqual(window.year.itemData(window.year.count()-1),'2002')
+            window.year.showPopup()
+            APP.processEvents()
+            scrollbar = window.year.view().verticalScrollBar()
+            self.assertTrue(scrollbar.isVisible())
+            self.assertGreater(scrollbar.maximum(),0)
+            window.year.hidePopup()
+            window.year.setCurrentIndex(window.year.findData('2002'))
+            window.month.setCurrentIndex(window.month.findData('12'))
+            self.assertEqual(window.model.rowCount(),1)
+        finally:
+            window.close()
 
     def test_month_combines_with_other_filters(self):
         key=file_key(self.paths[1]); self.cat.set_favourite(key,True); self.cat.set_tags(key,['Birthday'])

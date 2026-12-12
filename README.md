@@ -74,3 +74,9 @@ After reinstalling, add and rescan your media folders, open **People & Places**,
 If a tile shows **Preview unavailable** and the original is reachable, select the item and click **Repair thumbnail** in the preview. This regenerates its cache image without changing the original or the saved face data.
 
 In the full preview, **Delete…** moves the selected original to the Windows Recycle Bin after confirmation. If you restore it to its original location, press **Rescan** to bring it back with its saved labels.
+
+Choose **Set date taken…** on a photo to correct its year and month in MediaVault. The correction takes priority over folder and file dates, survives rescans, and is included in new label backups. **Use original date** clears the correction. The original photo is kept as it is.
+
+The **All years** list includes every year currently indexed. Scroll to reach older years. Manual corrections come first, followed by a photo’s recorded capture date, then the folder or file date. After upgrading, use **Rescan** once to refresh the date information for previously indexed photos. Photos without a usable date can still be corrected with **Set date taken…**.
+
+Use **Expand gallery** above the tiles to hide In Focus and give the gallery more room. **Restore gallery** brings back the selected item’s details and actions. Search and year/month filters remain available in either layout.

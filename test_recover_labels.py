@@ -48,7 +48,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(old_before, self.old.database.read_bytes())
         self.assertEqual(target_before, self.current.database.read_bytes())
         self.assertEqual(report, {'tags_added': 1, 'names_added': 2, 'labels_already_present': 0,
-                                  'unmatched_items': 1, 'faces_skipped': 2})
+                                  'unmatched_items': 1, 'faces_skipped': 2, 'dates_added': 0})
         self.assertEqual(migrate(self.old.database, self.current.database, expected=report)[0], report)
         backup_path, = (self.current.home / 'recovery-backups').glob('*.sqlite3')
         with self.current.connect() as db:

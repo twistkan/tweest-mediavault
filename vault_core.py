@@ -8,13 +8,27 @@ import sqlite3
 import threading
 import tempfile
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 PHOTO_EXT = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff', '.heic', '.heif'}
 VIDEO_EXT = {'.mp4', '.mov', '.m4v', '.avi', '.mkv', '.3gp', '.mts', '.m2ts', '.wmv'}
 
 MONTH_NAMES=('January','February','March','April','May','June','July','August','September','October','November','December')
+LIBRARY_YEAR = "COALESCE(substr(m.manual_date,1,4),substr(NULLIF(m.taken_date,''),1,4),NULLIF(m.folder_year,''),substr(m.date,1,4))"
+LIBRARY_MONTH = "COALESCE(substr(m.manual_date,6,2),substr(NULLIF(m.taken_date,''),6,2),NULLIF(m.folder_month,''),substr(m.date,6,2))"
+
+
+def validated_photo_date(value):
+    if not isinstance(value, str):
+        raise ValueError('Enter a valid date in YYYY-MM-DD format.')
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        raise ValueError('Enter a valid date in YYYY-MM-DD format.') from None
+    if parsed.isoformat() != value:
+        raise ValueError('Enter a valid date in YYYY-MM-DD format.')
+    return value
 
 def folder_month(path):
     """Read archive month folders without touching the original media."""
@@ -66,6 +80,11 @@ class Catalog:
             CREATE INDEX IF NOT EXISTS faces_person ON faces(person);
             CREATE TABLE IF NOT EXISTS folder_checks(path TEXT PRIMARY KEY,completed TEXT NOT NULL);
             ''')
+            if 'taken_date' not in {r[1] for r in db.execute('PRAGMA table_info(media)')}:
+                # NULL means the capture metadata has not been checked by this version.
+                db.execute('ALTER TABLE media ADD COLUMN taken_date TEXT')
+            if 'manual_date' not in {r[1] for r in db.execute('PRAGMA table_info(media)')}:
+                db.execute('ALTER TABLE media ADD COLUMN manual_date TEXT')
             if 'recycled' not in {r[1] for r in db.execute('PRAGMA table_info(media)')}:
                 db.execute('ALTER TABLE media ADD COLUMN recycled INTEGER NOT NULL DEFAULT 0')
             if 'folder_month' not in {r[1] for r in db.execute('PRAGMA table_info(media)')}:
@@ -117,7 +136,30 @@ class Catalog:
     def row(self, key, *, include_recycled=False):
         with self.connect() as db:
             r = db.execute('SELECT media.*,COALESCE(annotations.tags,\'[]\') tags,EXISTS(SELECT 1 FROM favourites f WHERE f.key=media.key) favourite FROM media LEFT JOIN annotations USING(key) WHERE key=? AND (recycled=0 OR ?)', (key, include_recycled)).fetchone()
-            return dict(r) if r else None
+            if r is None:
+                return None
+            result = dict(r)
+            result['date'] = result['manual_date'] or result['date']
+            return result
+
+    def set_photo_date(self, key, corrected_date):
+        if corrected_date is not None:
+            corrected_date = validated_photo_date(corrected_date)
+        with self.connect() as db:
+            result = db.execute(
+                "UPDATE media SET manual_date=? WHERE key=? AND kind='photo' AND recycled=0",
+                (corrected_date, key),
+            )
+            if not result.rowcount:
+                raise ValueError('Select an indexed photo to set its date.')
+
+    def years(self):
+        with self.connect() as db:
+            return [row[0] for row in db.execute(
+                f"SELECT DISTINCT {LIBRARY_YEAR} year FROM media m "
+                "WHERE m.recycled=0 "
+                "ORDER BY year DESC"
+            ) if row[0]]
 
     def items(self, text='', kind='', source=None, year='', limit=500, offset=0, favourite_only=False, month='', count_only=False, place=''):
         terms, args = ['m.recycled=0'], []
@@ -126,9 +168,9 @@ class Catalog:
         if source:
             terms.append('m.source=?'); args.append(source)
         if year:
-            terms.append("COALESCE(NULLIF(m.folder_year,''),substr(m.date,1,4))=?"); args.append(str(year))
+            terms.append(LIBRARY_YEAR+'=?'); args.append(str(year))
         if month:
-            terms.append("COALESCE(NULLIF(m.folder_month,''),substr(m.date,6,2))=?"); args.append(str(month).zfill(2))
+            terms.append(LIBRARY_MONTH+'=?'); args.append(str(month).zfill(2))
         if favourite_only:
             terms.append('EXISTS(SELECT 1 FROM favourites f WHERE f.key=m.key)')
         if place:
@@ -145,8 +187,8 @@ class Catalog:
         where = ' WHERE '+' AND '.join(terms) if terms else ''
         with self.connect() as db:
             if count_only:return db.execute('SELECT COUNT(*) FROM media m LEFT JOIN annotations a ON a.key=m.key'+where,args).fetchone()[0]
-            columns='m.key,m.source,m.path,m.name,m.kind,m.size,m.mtime,m.date,m.duration,m.width,m.height,m.thumb,m.error,m.ai_done'
-            return [dict(r) for r in db.execute('SELECT '+columns+',COALESCE(a.tags,\'[]\') tags,EXISTS(SELECT 1 FROM favourites f WHERE f.key=m.key) favourite FROM media m LEFT JOIN annotations a ON a.key=m.key'+where+' ORDER BY m.date DESC,m.path LIMIT ? OFFSET ?', args+[limit, offset])]
+            columns='m.key,m.source,m.path,m.name,m.kind,m.size,m.mtime,COALESCE(m.manual_date,m.date) date,m.manual_date,m.duration,m.width,m.height,m.thumb,m.error,m.ai_done'
+            return [dict(r) for r in db.execute('SELECT '+columns+',COALESCE(a.tags,\'[]\') tags,EXISTS(SELECT 1 FROM favourites f WHERE f.key=m.key) favourite FROM media m LEFT JOIN annotations a ON a.key=m.key'+where+' ORDER BY COALESCE(m.manual_date,m.date) DESC,m.path LIMIT ? OFFSET ?', args+[limit, offset])]
 
     def places(self):
         with self.connect() as db:
@@ -277,6 +319,34 @@ class Catalog:
                     results[face['media_key']] = max(results.get(face['media_key'], 0), score)
             return sorted(results, key=results.get, reverse=True)
 
+def photo_metadata_date(image):
+    try:
+        exif = image.getexif()
+        original = exif.get_ifd(0x8769).get(36867)
+    except (OSError, ValueError, TypeError, IndexError, SyntaxError):
+        return ''
+    for raw in (original, exif.get(36867), exif.get(306)):
+        if isinstance(raw, bytes):
+            raw = raw.decode('ascii', errors='ignore')
+        if isinstance(raw, str):
+            value = raw.strip()[:10].replace(':', '-')
+            try:
+                return validated_photo_date(value)
+            except ValueError:
+                continue
+    return ''
+
+
+def catalog_date(metadata_date, path, mtime):
+    if metadata_date:
+        return metadata_date
+    # A dated folder is more useful than the write time for a restored archive.
+    for part in reversed(path.parts[:-1]):
+        if len(part) == 4 and part.isdigit() and 1900 <= int(part) <= 2100:
+            return part + '-' + (folder_month(path) or '01') + '-01'
+    return datetime.fromtimestamp(mtime).date().isoformat()
+
+
 def make_thumbnail(path, output, kind):
     from PIL import Image, ImageOps
     duration = 0
@@ -297,8 +367,7 @@ def make_thumbnail(path, output, kind):
             capture.release()
     else:
         with Image.open(path) as original:
-            exif = original.getexif()
-            date = str(exif.get_ifd(0x8769).get(36867) or exif.get(36867) or exif.get(306) or '')[:10].replace(':', '-')
+            date = photo_metadata_date(original)
             image = ImageOps.exif_transpose(original).convert('RGB')
     width, height = image.size
     ImageOps.fit(image, (320, 320), method=Image.Resampling.LANCZOS).save(output, 'JPEG', quality=82)
@@ -343,6 +412,23 @@ class Indexer:
             pass
         return not self.stop.is_set()
 
+    def backfill_photo_date(self, path, key, info):
+        from PIL import Image
+        with Image.open(path) as original:
+            metadata_date = photo_metadata_date(original)
+        indexed_date = catalog_date(metadata_date, path, info.st_mtime)
+        latest = path.stat()
+        stamp = (info.st_size, info.st_mtime_ns)
+        if (latest.st_size, latest.st_mtime_ns) != stamp:
+            return False
+        with self.catalog.connect() as db:
+            changed = db.execute(
+                "UPDATE media SET taken_date=?,date=? "
+                "WHERE key=? AND size=? AND mtime=? AND taken_date IS NULL",
+                (metadata_date, indexed_date, key, *stamp),
+            )
+            return bool(changed.rowcount)
+
     def scan(self,paths=None):
         processed = changed = errors = 0
         sources=self.catalog.sources()
@@ -385,6 +471,9 @@ class Indexer:
                             changed += 1
                         if unchanged and (old['recycled'] or
                                           (not old['error'] and (self.catalog.thumbs/(key+'.jpg')).exists())):
+                            if old['kind']=='photo' and old['taken_date'] is None:
+                                if self.backfill_photo_date(path,key,info):
+                                    changed += 1
                             processed += 1
                             if processed%100==0:self.notify('progress',f'{processed:,} checked · {changed:,} updated · {errors:,} unsupported')
                             continue
@@ -395,15 +484,13 @@ class Indexer:
                             error = None
                         except Exception as exc:
                             width = height = duration = 0; date = ''; error = str(exc)[:250]; errors += 1
-                        # Folder dates are useful for old restored archives with unreliable mtimes.
-                        if not date:
-                            date = next((part[:4]+'-'+(folder_month(path) or '01')+'-01' for part in reversed(path.parts[:-1]) if len(part) == 4 and part.isdigit() and 1900 <= int(part) <= 2100), '')
-                        date = date or datetime.fromtimestamp(info.st_mtime).date().isoformat()
+                        metadata_date = date
+                        date = catalog_date(metadata_date,path,info.st_mtime)
                         with self.catalog.connect() as db:
                             db.execute('DELETE FROM faces WHERE media_key=?', (key,))
-                            db.execute('''INSERT INTO media(key,source,path,name,kind,size,mtime,date,duration,width,height,thumb,error,folder_month,folder_year) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                            ON CONFLICT(key) DO UPDATE SET source=excluded.source,size=excluded.size,mtime=excluded.mtime,date=excluded.date,duration=excluded.duration,width=excluded.width,height=excluded.height,thumb=excluded.thumb,error=excluded.error,folder_month=excluded.folder_month,folder_year=excluded.folder_year,embedding=NULL,ai_done=0,recycled=0''',
-                            (key, source['id'], str(path), path.name, kind, info.st_size, info.st_mtime_ns, date, duration, width, height, str(output) if not error else '', error,folder_month(path),folder_year(path)))
+                            db.execute('''INSERT INTO media(key,source,path,name,kind,size,mtime,date,duration,width,height,thumb,error,folder_month,folder_year,taken_date) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            ON CONFLICT(key) DO UPDATE SET source=excluded.source,size=excluded.size,mtime=excluded.mtime,date=excluded.date,duration=excluded.duration,width=excluded.width,height=excluded.height,thumb=excluded.thumb,error=excluded.error,folder_month=excluded.folder_month,folder_year=excluded.folder_year,taken_date=excluded.taken_date,embedding=NULL,ai_done=0,recycled=0''',
+                            (key, source['id'], str(path), path.name, kind, info.st_size, info.st_mtime_ns, date, duration, width, height, str(output) if not error else '', error,folder_month(path),folder_year(path),metadata_date))
                         changed += 1; processed += 1
                         self.notify('progress', f'{processed:,} checked · {changed:,} updated · {errors:,} unsupported')
                     except OSError as exc:
